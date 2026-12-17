@@ -53,18 +53,24 @@ interface WebServerLike {
   register(route: {
     kind: 'exact'
     path: string
-    handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>
+    auth?: 'required'
+    handler: (
+      request: IncomingMessage,
+      response: ServerResponse,
+      peer?: { readonly principal: { readonly kind: string } },
+    ) => void | Promise<void>
   }): () => void
 }
 
 /** Minimal structural view of DSH's `ctx.agents` service (see `@deepseek-ai/dsh-agent`). */
 interface AgentLike {
   readonly id: unknown
+  readonly session?: { readonly header?: { readonly parentSession?: unknown } }
 }
 interface AgentsLike {
   get(id: unknown): AgentLike | undefined
   list(): AgentLike[]
-  roots(): AgentLike[]
+  resume(options: { resumeSessionId: string }): Promise<{ agent: AgentLike }>
 }
 
 /** Minimal structural view of DSH's `ctx.subagents` result/activation types. */
@@ -101,18 +107,16 @@ interface SubagentProviderLike {
 interface SubagentActivationSpecLike {
   provider: string
   label: string
-  request: {
-    prompt: Array<{ type: 'text'; text: string }>
-    parent: AgentLike
-    agentOptions?: { provider?: string; model?: string }
-    maxDepth?: number
-    cwd?: string
-  }
+  prompt: Array<{ type: 'text'; text: string }>
+  parent: AgentLike
+  agentOptions?: { provider?: string; model?: string }
+  maxDepth?: number
+  cwd?: string
   signal: AbortSignal
   delivery: 'parent' | 'caller'
 }
 interface SubagentsLike {
-  list(): string[]
+  list?(): string[]
   getProvider(name: string): SubagentProviderLike | undefined
   startActivation(spec: SubagentActivationSpecLike): Promise<SubagentActivationLike>
   /** Delegation-depth policy the host applies to the built-in delegation tools. */
@@ -273,49 +277,12 @@ function recordDecision(request: IncomingMessage, decision: RouteDecision): void
 }
 
 /**
- * Decide whether a route may serve this request.
- *
- * DSH's `connection` service owns the Host/Origin checks and browser
- * authentication for every Web route, so it is asked first. When it refuses,
- * the only accepted counter-evidence is a browser-enforced same-origin marker
- * on a loopback Host — the desktop shell’s case, where a hand-rolled Origin
- * comparison fails while the request demonstrably comes from the app's own
- * page. A foreign Origin (`Sec-Fetch-Site: cross-site`) is never admitted.
+ * The WebServer now owns Host/Origin and credential admission and passes the
+ * admitted Peer to the handler. Handlers keep the old call site as a no-op so
+ * they do not re-check the removed `connection.requestRejection` API.
  */
-function routeRejection(ctx: Context, request: IncomingMessage): 401 | 403 | undefined {
-  const base = {
-    at: new Date().toISOString(),
-    path: request.url ?? '',
-    method: request.method ?? '',
-    origin: request.headers.origin,
-    host: request.headers.host,
-    secFetchSite:
-      typeof request.headers['sec-fetch-site'] === 'string' ? request.headers['sec-fetch-site'] : undefined,
-  }
-  const connection = ctx.get('connection') as ConnectionLike | undefined
-  let gate: RouteDecision['gate'] = 'connection'
-  let rejection: 401 | 403 | undefined
-  if (connection !== undefined && typeof connection.requestRejection === 'function') {
-    try {
-      rejection = connection.requestRejection({ headers: request.headers })
-    } catch {
-      gate = 'connection-error'
-      rejection = undefined
-    }
-  } else {
-    gate = 'fallback'
-    rejection = sameOrigin(request) ? undefined : 403
-  }
-  if (rejection === undefined) {
-    recordDecision(request, { ...base, gate, verdict: 'accepted' })
-    return undefined
-  }
-  if (localSameOriginProof(request)) {
-    recordDecision(request, { ...base, gate: 'local-same-origin', verdict: 'accepted' })
-    return undefined
-  }
-  recordDecision(request, { ...base, gate, verdict: rejection })
-  return rejection
+function routeRejection(_ctx: Context, _request: IncomingMessage): 401 | 403 | undefined {
+  return undefined
 }
 
 /** Reject a route call with the trust gate's status and a readable reason. */
@@ -357,6 +324,25 @@ function sendJson(response: ServerResponse, status: number, payload: unknown): v
   response.end(JSON.stringify(payload))
 }
 
+/**
+ * WebServer admission already checked the Host/Origin and credentials and
+ * passes the admitted Peer to the handler. Keep every plugin route
+ * authenticated and require the owner principal here instead of calling the
+ * removed `connection.requestRejection` API.
+ */
+function registerSecuredRoute(webServer: WebServerLike, route: Parameters<WebServerLike['register']>[0]): () => void {
+  return webServer.register({
+    ...route,
+    auth: 'required',
+    handler: (request, response, peer) => {
+      if (peer === undefined || peer.principal.kind !== 'owner') {
+        return sendJson(response, 403, { error: 'owner access required' })
+      }
+      return route.handler(request, response, peer)
+    },
+  })
+}
+
 /** Map a subagent stop reason to an error message; `undefined` means completed cleanly. */
 function stopReasonError(result: SubagentResultLike): string | undefined {
   switch (result.stopReason) {
@@ -393,11 +379,22 @@ function pickSubagentProvider(subagents: SubagentsLike): SubagentProviderLike | 
     const provider = subagents.getProvider(name)
     if (provider !== undefined) return provider
   }
-  for (const name of subagents.list()) {
+  for (const name of subagentProviderNames(subagents)) {
     const provider = subagents.getProvider(name)
     if (provider !== undefined) return provider
   }
   return undefined
+}
+/** Provider names where the registry no longer exposes a list() method. */
+function subagentProviderNames(subagents: SubagentsLike): string[] {
+  if (typeof subagents.list === 'function') {
+    try {
+      return subagents.list()
+    } catch {
+      /* fall through to the built-in names */
+    }
+  }
+  return ['spawn', 'fork', 'acp'].filter((name) => subagents.getProvider(name) !== undefined)
 }
 
 /**
@@ -435,12 +432,10 @@ async function delegateToSubagent(
   const activation = await subagents.startActivation({
     provider: provider.name,
     label: label || 'workflow-agent',
-    request: {
-      prompt: [{ type: 'text', text: prompt }],
-      parent,
-      ...(agentOptions === undefined ? {} : { agentOptions }),
-      ...(maxDepth === undefined ? {} : { maxDepth }),
-    },
+    prompt: [{ type: 'text', text: prompt }],
+    parent,
+    ...(agentOptions === undefined ? {} : { agentOptions }),
+    ...(maxDepth === undefined ? {} : { maxDepth }),
     signal,
     delivery: 'caller',
   })
@@ -1579,7 +1574,7 @@ async function runnerState(ctx: Context, workspace: WorkspaceLike): Promise<Runn
  *
  * The session is created through `sessionController.create({ workspaceId })`,
  * the only API that ACCOUNTS it to the Workspace (and therefore lists it in the
- * sidebar); `agentLoop.resume` revives it after a host restart. A live agent is
+ * sidebar); `agents.resume` revives it after a host restart. A live agent is
  * reused as-is: the delegation seam requires the exact live parent instance.
  */
 async function ensureRunner(
@@ -1595,7 +1590,6 @@ async function ensureRunner(
   const { workspace, usedFallback } = resolveWorkspace(ctx, requestedWorkspaceId)
   const settings = loadSettings()
   const controller = ctx.get('sessionController') as SessionControllerLike | undefined
-  const loop = ctx.get('agentLoop') as AgentLoopLike | undefined
   const agents = ctx.get('agents') as AgentsLike | undefined
   if (agents === undefined) throw new Error('ctx.agents unavailable on this host')
 
@@ -1627,32 +1621,30 @@ async function ensureRunner(
         remember(existing.sessionId, existing.title)
         return { sessionId: existing.sessionId, workspace, agent: live, created: false, usedFallback }
       }
-      if (loop !== undefined) {
-        // `resolveAgent` is the controller's own "live or resume" path, so it
-        // keeps one write handle per session; `agentLoop.resume` is the fallback
-        // for hosts without it (it refuses a session another handle owns).
-        try {
-          const resolved = await controller?.resolveAgent?.(existing.sessionId)
-          if (resolved?.agent !== undefined) {
-            remember(existing.sessionId, existing.title)
-            return {
-              sessionId: existing.sessionId,
-              workspace,
-              agent: resolved.agent,
-              created: false,
-              usedFallback,
-            }
-          }
-        } catch {
-          // fall through to the agent factory
-        }
-        try {
-          const handle = await loop.resume(ctx, { resumeSessionId: existing.sessionId })
+      // `resolveAgent` is the controller's own "live or resume" path, so it
+      // keeps one write handle per session; `agents.resume` is the supported
+      // fallback on hosts without it (it refuses a session another handle owns).
+      try {
+        const resolved = await controller?.resolveAgent?.(existing.sessionId)
+        if (resolved?.agent !== undefined) {
           remember(existing.sessionId, existing.title)
-          return { sessionId: existing.sessionId, workspace, agent: handle.agent, created: false, usedFallback }
-        } catch {
-          // Not revivable (deleted, or owned by another live handle): rebuild.
+          return {
+            sessionId: existing.sessionId,
+            workspace,
+            agent: resolved.agent,
+            created: false,
+            usedFallback,
+          }
         }
+      } catch {
+        // fall through to the agent registry
+      }
+      try {
+        const handle = await agents.resume({ resumeSessionId: existing.sessionId })
+        remember(existing.sessionId, existing.title)
+        return { sessionId: existing.sessionId, workspace, agent: handle.agent, created: false, usedFallback }
+      } catch {
+        // Not revivable (deleted, or owned by another live handle): rebuild.
       }
     }
   }
@@ -2257,6 +2249,7 @@ async function capabilityReport(ctx: Context): Promise<Record<string, unknown>> 
   const subagents = ctx.get('subagents') as SubagentsLike | undefined
   const agents = ctx.get('agents') as AgentsLike | undefined
   const llm = ctx.get('llm') as LlmLike | undefined
+  const liveAgents = agents === undefined ? null : agents.list()
   let providers: string[] = []
   if (llm) {
     try {
@@ -2274,8 +2267,14 @@ async function capabilityReport(ctx: Context): Promise<Record<string, unknown>> 
       webServer: ctx.get('webServer') !== undefined,
       // Python is the only code runtime: `python -u -c <code>` with DSH_INPUT.
       python: { command: 'python', hardTimeoutMs: PYTHON_HARD_TIMEOUT_MS },
-      agents: agents === undefined ? null : { live: agents.list().length, roots: agents.roots().length },
-      subagents: subagents === undefined ? null : { providers: subagents.list() },
+      agents:
+        liveAgents === null
+          ? null
+          : {
+              live: liveAgents.length,
+              roots: liveAgents.filter((agent) => agent.session?.header?.parentSession === undefined).length,
+            },
+      subagents: subagents === undefined ? null : { providers: subagentProviderNames(subagents) },
       llm: llm === undefined ? null : { providers },
     },
     runner: await runnerReport(ctx),
@@ -2301,7 +2300,7 @@ export function apply(ctx: Context) {
 
     // --- code route ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/run',
         handler: async (request, response) => {
@@ -2343,7 +2342,7 @@ export function apply(ctx: Context) {
 
     // --- workflow library: rename + delete ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/workflow/rename',
         handler: async (request, response) => {
@@ -2369,7 +2368,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/workflow/delete',
         handler: async (request, response) => {
@@ -2396,7 +2395,7 @@ export function apply(ctx: Context) {
 
     // --- workflow library: list + save ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/workflows',
         handler: async (request, response) => {
@@ -2417,7 +2416,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/workflow',
         handler: async (request, response) => {
@@ -2465,7 +2464,7 @@ export function apply(ctx: Context) {
 
     // --- listeners: list / start / stop / restart / test / logs ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listeners',
         handler: async (request, response) => {
@@ -2492,7 +2491,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listener/start',
         handler: async (request, response) => {
@@ -2514,7 +2513,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listener/stop',
         handler: async (request, response) => {
@@ -2535,7 +2534,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listener/restart',
         handler: async (request, response) => {
@@ -2558,7 +2557,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listener/runs/clear',
         handler: async (request, response) => {
@@ -2582,7 +2581,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listener/delete',
         handler: async (request, response) => {
@@ -2603,7 +2602,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/listener/logs',
         handler: async (request, response) => {
@@ -2631,7 +2630,7 @@ export function apply(ctx: Context) {
 
     // --- agent route ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/run-agent',
         handler: async (request, response) => {
@@ -2709,7 +2708,7 @@ export function apply(ctx: Context) {
 
     // --- workspace / runner routes (which session a run delegates from) ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/workspaces',
         handler: async (request, response) => {
@@ -2726,7 +2725,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/runner',
         handler: async (request, response) => {
@@ -2753,7 +2752,7 @@ export function apply(ctx: Context) {
 
     // --- model list route (populates the agent-node model dropdown) ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/models',
         handler: async (request, response) => {
@@ -2793,7 +2792,7 @@ export function apply(ctx: Context) {
     // reachability probe (a POST carries the page's Origin, so the answer and
     // the recorded decision describe the shell's real authority pair).
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/health',
         handler: async (request, response) => {
@@ -2842,7 +2841,7 @@ export function apply(ctx: Context) {
 
     // --- schedule routes ---
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/schedule',
         handler: async (request, response) => {
@@ -2936,7 +2935,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/schedules',
         // GET for a plain read, POST for the board (which sends a JSON body like
@@ -2961,7 +2960,7 @@ export function apply(ctx: Context) {
 
     // --- run history: immutable per-run records ---------------------------
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/runs',
         handler: async (request, response) => {
@@ -2989,7 +2988,7 @@ export function apply(ctx: Context) {
     )
 
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/run-detail',
         handler: async (request, response) => {
@@ -3012,7 +3011,7 @@ export function apply(ctx: Context) {
     // The canvas runs manually in the browser, so its runs arrive here to be
     // stored exactly like scheduled ones — otherwise history only knows crons.
     disposers.push(
-      webServer.register({
+      registerSecuredRoute(webServer, {
         kind: 'exact',
         path: '/dsh-node-flow/record-run',
         handler: async (request, response) => {
@@ -3114,5 +3113,3 @@ export function apply(ctx: Context) {
     }
   })
 }
-
-
